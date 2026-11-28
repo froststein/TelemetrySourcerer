@@ -90,6 +90,30 @@ for ($index = 0; $index -lt $document.reports.Count; ++$index) {
 Assert-Condition (($exitCode -eq 2) -eq $hasIncomplete) 'The CLI exit code does not match report completion states.'
 Assert-Condition ($document.reports[2].rows.Count -gt 0) 'Driver-service enumeration returned no rows on the smoke-test host.'
 
+# The DLL view can legitimately contain zero difference rows. Require evidence
+# that it inspected modules and compared entries, so an unavailable collector
+# cannot pass merely by returning a valid empty report. Keep the application's
+# existing report schema: this anchored summary is emitted by CollectHooks.
+$comparisonPattern = '\A(?<inspected>[0-9]+) of (?<loaded>[0-9]+) loaded module images inspected; (?<compared>[0-9]+) export entry windows compared; (?<differences>[0-9]+) differences\.\z'
+$comparisonMatches = @(
+    foreach ($note in $document.reports[1].notes) {
+        $comparisonMatch = [regex]::Match($note, $comparisonPattern)
+        if ($comparisonMatch.Success) { $comparisonMatch }
+    }
+)
+Assert-Condition ($comparisonMatches.Count -eq 1) 'Expected exactly one DLL comparison coverage summary.'
+$comparisonGroups = $comparisonMatches[0].Groups
+$dllCoverage = [ordered]@{
+    modules_inspected = [uint64]$comparisonGroups['inspected'].Value
+    modules_loaded = [uint64]$comparisonGroups['loaded'].Value
+    export_windows_compared = [uint64]$comparisonGroups['compared'].Value
+    differences = [uint64]$comparisonGroups['differences'].Value
+}
+Assert-Condition ($dllCoverage.modules_inspected -gt 0 -and $dllCoverage.modules_inspected -le $dllCoverage.modules_loaded) 'DLL comparison inspected no modules or reported inconsistent module counts.'
+Assert-Condition ($dllCoverage.export_windows_compared -gt 0) 'DLL comparison did not compare any executable export entry windows on the smoke-test host.'
+Assert-Condition ($dllCoverage.differences -eq $document.reports[1].rows.Count -and $dllCoverage.differences -le $dllCoverage.export_windows_compared) 'DLL difference rows do not match comparison coverage counts.'
+Write-Host ("DLL coverage: {0} of {1} modules inspected; {2} export entry windows compared; {3} differences." -f $dllCoverage.modules_inspected, $dllCoverage.modules_loaded, $dllCoverage.export_windows_compared, $dllCoverage.differences)
+
 # This is a narrow regression check of static imports, not a proof of all behavior.
 if ($DumpbinPath) {
     $dumpbin = (Resolve-Path -LiteralPath $DumpbinPath).Path
@@ -110,6 +134,7 @@ if ($DumpbinPath) {
     application_version = $document.version
     cli_exit_code = $exitCode
     schema_checks_passed = $true
+    dll_comparison_coverage = $dllCoverage
     imports_checked = [bool]$DumpbinPath
     reports = $summary
 } | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $output 'smoke-summary.json') -Encoding utf8
