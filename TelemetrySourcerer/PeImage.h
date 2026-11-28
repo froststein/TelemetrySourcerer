@@ -21,6 +21,8 @@ struct Metadata {
     std::uint32_t exportSize = 0;
     std::uint32_t relocationRva = 0;
     std::uint32_t relocationSize = 0;
+    // OptionalHeader.ImageBase: preferred address in a file, but the Windows
+    // loader can replace it with the actual mapped address in loaded headers.
     std::uint64_t preferredBase = 0;
 };
 
@@ -71,6 +73,11 @@ private:
 // Accepts a bounded copy of just the image headers, including section headers.
 bool ReadMetadata(const std::uint8_t* data, std::size_t size,
                   Metadata& metadata, std::string& error);
-bool SameImage(const Metadata& left, const Metadata& right) noexcept;
+// The mapped base must come from the observed module, not its PE header. When
+// supplied, a loaded ImageBase may equal that address or the disk preference.
+// All other identity fields remain exact matches. A zero base keeps a strict
+// disk-to-disk comparison. The optional mismatch receives a static field name.
+bool SameImage(const Metadata& disk, const Metadata& loaded,
+               std::uint64_t mappedBase = 0, const char** mismatch = nullptr) noexcept;
 
 }  // namespace telemetry::pe

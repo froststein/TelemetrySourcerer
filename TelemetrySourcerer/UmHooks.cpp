@@ -232,9 +232,21 @@ void InspectModule(HMODULE observed, Report& report, Counts& counts) {
         AddDiagnostic(report, operation, ERROR_BAD_EXE_FORMAT, Ascii(parseError));
         return;
     }
-    if (!pe::SameImage(disk.metadata(), loaded) || loaded.imageSize != moduleInfo.SizeOfImage) {
+    const auto mappedBase = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(module.get()));
+    const char* differingField = nullptr;
+    if (!pe::SameImage(disk.metadata(), loaded, mappedBase, &differingField)) {
         AddDiagnostic(report, operation, ERROR_REVISION_MISMATCH,
-            L"Loaded and disk image metadata differ; byte comparison was skipped.");
+            L"Loaded and disk image metadata differ (" + Ascii(differingField) +
+            L"); byte comparison was skipped. ImageBase: disk=" + Hex(disk.metadata().preferredBase) +
+            L", loaded=" + Hex(loaded.preferredBase) + L", mapped=" + Hex(mappedBase) + L".");
+        return;
+    }
+    if (loaded.imageSize != moduleInfo.SizeOfImage || moduleInfo.lpBaseOfDll != module.get()) {
+        AddDiagnostic(report, operation, ERROR_REVISION_MISMATCH,
+            L"Loaded PE bounds disagree with GetModuleInformation; byte comparison was skipped. "
+            L"SizeOfImage: header=" + Hex(loaded.imageSize) + L", reported=" +
+            Hex(moduleInfo.SizeOfImage) + L". Base: observed=" + Hex(mappedBase) +
+            L", reported=" + Hex(reinterpret_cast<std::uintptr_t>(moduleInfo.lpBaseOfDll)) + L".");
         return;
     }
     ++counts.inspectedModules;

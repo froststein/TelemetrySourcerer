@@ -102,14 +102,32 @@ bool ReadMetadata(const std::uint8_t* data, std::size_t size,
     return true;
 }
 
-bool SameImage(const Metadata& left, const Metadata& right) noexcept {
-    return left.machine == right.machine && left.magic == right.magic &&
-           left.sectionCount == right.sectionCount && left.timestamp == right.timestamp &&
-           left.imageSize == right.imageSize && left.headerSize == right.headerSize &&
-           left.checksum == right.checksum && left.entryPoint == right.entryPoint &&
-           left.exportRva == right.exportRva && left.exportSize == right.exportSize &&
-           left.relocationRva == right.relocationRva && left.relocationSize == right.relocationSize &&
-           left.preferredBase == right.preferredBase;
+bool SameImage(const Metadata& disk, const Metadata& loaded,
+               std::uint64_t mappedBase, const char** mismatch) noexcept {
+    if (mismatch) *mismatch = nullptr;
+    const auto different = [&](const char* field) {
+        if (mismatch) *mismatch = field;
+        return false;
+    };
+    if (disk.machine != loaded.machine) return different("Machine");
+    if (disk.magic != loaded.magic) return different("OptionalHeader.Magic");
+    if (disk.sectionCount != loaded.sectionCount) return different("NumberOfSections");
+    if (disk.timestamp != loaded.timestamp) return different("TimeDateStamp");
+    if (disk.imageSize != loaded.imageSize) return different("SizeOfImage");
+    if (disk.headerSize != loaded.headerSize) return different("SizeOfHeaders");
+    if (disk.checksum != loaded.checksum) return different("CheckSum");
+    if (disk.entryPoint != loaded.entryPoint) return different("AddressOfEntryPoint");
+    if (disk.peOffset != loaded.peOffset) return different("e_lfanew");
+    if (disk.exportRva != loaded.exportRva) return different("ExportDirectory.RVA");
+    if (disk.exportSize != loaded.exportSize) return different("ExportDirectory.Size");
+    if (disk.relocationRva != loaded.relocationRva) return different("BaseRelocationDirectory.RVA");
+    if (disk.relocationSize != loaded.relocationSize) return different("BaseRelocationDirectory.Size");
+    // Windows can rewrite the in-memory ImageBase when applying ASLR. Accept
+    // only its original preference or the independently observed module base;
+    // an unrelated address still indicates an incomparable image.
+    if (loaded.preferredBase != disk.preferredBase &&
+        (!mappedBase || loaded.preferredBase != mappedBase)) return different("ImageBase");
+    return true;
 }
 
 bool Image::Parse(const std::uint8_t* data, std::size_t size, std::string& error) {
