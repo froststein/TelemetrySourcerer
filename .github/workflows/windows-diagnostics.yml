@@ -53,6 +53,7 @@ jobs:
           $package = 'build/package-${{ matrix.configuration }}'
           New-Item -ItemType Directory -Path $package -Force | Out-Null
           Copy-Item './build/${{ matrix.configuration }}/TelemetrySourcerer.exe', './build/${{ matrix.configuration }}/TelemetrySourcerer-cli.exe', './README.md', './LICENSE' -Destination $package
+          Copy-Item './docs' -Destination "$package/docs" -Recurse
           Copy-Item './build/test-results-${{ matrix.configuration }}.xml' -Destination $package
           Copy-Item './build/smoke-${{ matrix.configuration }}' -Destination "$package/smoke" -Recurse
 
