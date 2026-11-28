@@ -26,6 +26,11 @@ void W32(Bytes& bytes, std::size_t offset, std::uint32_t value) {
     W16(bytes, offset + 2, static_cast<std::uint16_t>(value >> 16));
 }
 
+void W64(Bytes& bytes, std::size_t offset, std::uint64_t value) {
+    W32(bytes, offset, static_cast<std::uint32_t>(value));
+    W32(bytes, offset + 4, static_cast<std::uint32_t>(value >> 32));
+}
+
 Bytes Fixture() {
     Bytes bytes(0x800);
     W16(bytes, 0, 0x5a4d);
@@ -79,6 +84,20 @@ Bytes Fixture() {
     return bytes;
 }
 
+Bytes Fixture32() {
+    auto bytes = Fixture();
+    W16(bytes, 0x84, 0x014c);
+    W16(bytes, 0x98, 0x10b);
+    W32(bytes, 0xb4, 0x00400000);
+    std::fill(bytes.begin() + 0xf8, bytes.begin() + 0x188, 0);
+    W32(bytes, 0xf4, 16);
+    W32(bytes, 0xf8, 0x2000);
+    W32(bytes, 0xfc, 0x100);
+    W32(bytes, 0x120, 0x3000);
+    W32(bytes, 0x124, 12);
+    return bytes;
+}
+
 unsigned rejectedCases = 0;
 void Reject(const std::function<void(Bytes&)>& mutation, const char* description) {
     auto bytes = Fixture();
@@ -116,19 +135,81 @@ void ValidImage() {
     Check(!telemetry::pe::SameImage(metadata, image.metadata()), "Changed image identity was accepted");
 
     // PE32 has a different ImageBase, directory-count and directory location.
-    auto pe32 = Fixture();
-    W16(pe32, 0x84, 0x014c);
-    W16(pe32, 0x98, 0x10b);
-    W32(pe32, 0xb4, 0x00400000);
-    std::fill(pe32.begin() + 0xf8, pe32.begin() + 0x188, 0);
-    W32(pe32, 0xf4, 16);
-    W32(pe32, 0xf8, 0x2000);
-    W32(pe32, 0xfc, 0x100);
-    W32(pe32, 0x120, 0x3000);
-    W32(pe32, 0x124, 12);
+    auto pe32 = Fixture32();
     Check(image.Parse(pe32.data(), pe32.size(), error), "Valid PE32 fixture was rejected");
     Check(image.metadata().preferredBase == 0x00400000 && image.exports().size() == 3,
         "PE32 optional header fields were misread");
+}
+
+void LoadedImageIdentity() {
+    using telemetry::pe::Metadata;
+    using telemetry::pe::SameImage;
+    struct IdentityCase {
+        const char* field;
+        void (*change)(Metadata&);
+    };
+    const IdentityCase changes[] = {
+        {"Machine", [](Metadata& m) { ++m.machine; }},
+        {"OptionalHeader.Magic", [](Metadata& m) { ++m.magic; }},
+        {"NumberOfSections", [](Metadata& m) { ++m.sectionCount; }},
+        {"TimeDateStamp", [](Metadata& m) { ++m.timestamp; }},
+        {"SizeOfImage", [](Metadata& m) { ++m.imageSize; }},
+        {"SizeOfHeaders", [](Metadata& m) { ++m.headerSize; }},
+        {"CheckSum", [](Metadata& m) { ++m.checksum; }},
+        {"AddressOfEntryPoint", [](Metadata& m) { ++m.entryPoint; }},
+        {"e_lfanew", [](Metadata& m) { ++m.peOffset; }},
+        {"ExportDirectory.RVA", [](Metadata& m) { ++m.exportRva; }},
+        {"ExportDirectory.Size", [](Metadata& m) { ++m.exportSize; }},
+        {"BaseRelocationDirectory.RVA", [](Metadata& m) { ++m.relocationRva; }},
+        {"BaseRelocationDirectory.Size", [](Metadata& m) { ++m.relocationSize; }}
+    };
+    for (const bool pe32 : {false, true}) {
+        const auto bytes = pe32 ? Fixture32() : Fixture();
+        telemetry::pe::Image disk;
+        std::string error;
+        Check(disk.Parse(bytes.data(), bytes.size(), error), "Identity fixture was rejected");
+
+        // A loaded-header snapshot is shorter than the raw file. ASLR can also
+        // replace its ImageBase field without changing the image's identity.
+        Bytes headers(bytes.begin(), bytes.begin() + disk.metadata().headerSize);
+        const std::uint64_t mappedBase = pe32 ? 0x65000000ull : 0x00007ffb12340000ull;
+        if (pe32) W32(headers, 0xb4, static_cast<std::uint32_t>(mappedBase));
+        else W64(headers, 0xb0, mappedBase);
+        Metadata loaded;
+        Check(telemetry::pe::ReadMetadata(headers.data(), headers.size(), loaded, error),
+            "Header-only ASLR snapshot was rejected");
+        Check(loaded.preferredBase == mappedBase, "Loaded ImageBase width or offset was misread");
+        Check(!SameImage(disk.metadata(), loaded),
+            "Disk-to-disk comparison unexpectedly ignored ImageBase");
+        const char* mismatch = "stale";
+        Check(SameImage(disk.metadata(), loaded, mappedBase, &mismatch) && !mismatch,
+            "The loader's exact ASLR base was treated as a different image");
+        Check(!SameImage(disk.metadata(), loaded, mappedBase + 0x10000, &mismatch) &&
+            mismatch && std::strcmp(mismatch, "ImageBase") == 0,
+            "An unrelated loaded ImageBase was accepted");
+        Check(!SameImage(disk.metadata(), loaded, 0, &mismatch),
+            "An unverified ASLR base was accepted");
+        Check(SameImage(disk.metadata(), disk.metadata(), mappedBase),
+            "A loader-preserved preferred ImageBase was rejected");
+        Check(SameImage(disk.metadata(), disk.metadata(), disk.metadata().preferredBase),
+            "An image loaded at its preferred base was rejected");
+
+        // Allowing the observed ASLR address must not mask real identity
+        // differences, including a replaced on-disk file with the same base.
+        for (const auto& item : changes) {
+            auto different = loaded;
+            item.change(different);
+            Check(!SameImage(disk.metadata(), different, mappedBase, &mismatch) &&
+                mismatch && std::strcmp(mismatch, item.field) == 0,
+                "ASLR handling hid a changed image-identity field");
+        }
+        auto different = loaded;
+        different.preferredBase = 0;
+        Check(!SameImage(disk.metadata(), different, mappedBase, &mismatch),
+            "A zero loaded ImageBase was accepted");
+        Check(disk.metadata().preferredBase != mappedBase && loaded.preferredBase == mappedBase,
+            "Identity comparison modified its input metadata");
+    }
 }
 
 void RelocationsAndBoundaries() {
@@ -201,10 +282,11 @@ void MalformedImages() {
 int main() {
     try {
         ValidImage();
+        LoadedImageIdentity();
         RelocationsAndBoundaries();
         MalformedImages();
         std::cout << "PE parser checks passed: PE32/PE32+, exports, forwarding, ordinals, "
-            "relocations, image identity, range boundaries, " << rejectedCases <<
+            "relocations, ASLR-aware image identity, range boundaries, " << rejectedCases <<
             " malformed fixtures, and 2048 truncated prefixes.\n";
         return 0;
     } catch (const std::exception& error) {
