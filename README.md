@@ -1,96 +1,97 @@
-# Telemetry Sourcerer
+# Telemetry Sourcerer — Windows 11 diagnostics edition
 
-<p align="center">
-  <img src="https://www.publicdomainpictures.net/pictures/180000/nahled/wizard-with-wand.jpg" height="250" />
-</p>
+Version **0.12.0**, developed on the **`windows11-diagnostics`** branch of the [fork](https://github.com/froststein/TelemetrySourcerer). This edition inventories accessible Windows telemetry metadata and compares selected DLL entry bytes in its own process. It is read-only: it does not disable telemetry, remove hooks, alter callbacks, or load a custom kernel driver.
 
-## Introduction
+The intended desktop target is **Windows 11 26H2, x64**. **Validation on that exact Windows 11 desktop release is pending.** Successful compilation, portable tests, and Windows Server CI are separate evidence; none alone establishes Windows 11 runtime compatibility. See [the validation checklist](docs/VALIDATION.md).
 
-Telemetry Sourcerer can enumerate and disable common sources of telemetry used by AV/EDR on Windows.
+The original project and its release history remain available in the upstream repository and the fork's `master` branch. This branch replaces the original suppression features with supported user-mode diagnostics APIs.
 
-Red teamers and security enthusiasts can use this tool in a lab environment to:
+## Collectors and their scope
 
-- Identify collection-based blind spots in the products they're up against.
-- Determine which sources of telemetry generate particular types of events.
-- Validate whether using the tool's tampering capabilities can lead to detection.
+| Collector | What it reports | Limits that matter |
+| --- | --- | --- |
+| ETW sessions and providers (`etw`) | Accessible sessions, observed provider associations, GUIDs, names where available, levels, and provider process IDs | Visibility depends on permissions and API scope. Private or protected sessions may be absent or unavailable. This is not a system-wide completeness guarantee. |
+| DLL entry differences (`hooks`) | Module, named export, ordinal, RVA, and entry-byte differences between this process and the corresponding disk file | First 16 bytes of named executable exports only. No other-process, IAT/EAT, or kernel scanning. Differences are observations, not proof of a malicious hook. |
+| Driver services (`drivers`) | Service Control Manager driver-service records, state, start mode, and configured image path where accessible | Service records are not an inventory of all loaded kernel modules. No kernel callback addresses are enumerated. |
+| File-system filters (`filters`) | Filter Manager metadata, including filter kind and supported altitude, frame, and instance fields | Uses FltLib enumeration. It does not retrieve callback addresses or inspect filter behavior. |
 
-For details on building a private lab, consider reading my post on [Diverting EDR Telemetry to Private Infrastructure](http://jackson-t.ca/edr-reversing-evading-03.html). 
+### ETW interpretation
 
-> **OPSEC WARNING**: Although it's possible to use this in targeted environments, there are OPSEC risks when using any offensive security tool _as is_. You can instead leverage the code from this project into your own tooling for operational use and combine with other techniques to reduce the footprint it creates.
+Session enumeration and provider enumeration are separate snapshots. Sessions remain visible even if no provider association was observed. A providerless row does **not** establish that the session produces no telemetry.
 
-## Features
+Provider logger IDs are associated only with an exact, unambiguous match to the full session context returned by Windows. The collector does not truncate a context to manufacture a match. Unmatched or ambiguous associations remain unresolved and produce diagnostics. Provider names are optional metadata; a GUID remains useful when name resolution fails.
 
-- Enumerates various kernel-mode callbacks with the ability to suppress them.
-- Detects inline user-mode hooks within the process, with the ability to unhook them.
-- Lists ETW sessions and providers while highlighting potentially relevant ones to disable.
+### DLL comparison interpretation
 
-## Screenshots
+The collector enumerates modules already present in this process, holds temporary references during inspection, reads the corresponding file without executing it, and validates PE structure and image identity before comparing code. It does not load arbitrary DLLs to inspect them. The disk file is a comparison baseline, not a separately authenticated clean image.
 
-<p align="center">
-  <img src="https://i.imgur.com/W6EODwb.png" />
-  <br><br>
-  <img src="https://i.imgur.com/WzjTNnP.png" />
-  <br><br>
-  <img src="https://i.imgur.com/dqwidfM.png" />
-</p>
+Forwarded exports, data exports, unnamed exports, and null entries are excluded from code comparison. Windows that overlap base relocations are skipped to avoid attributing relocation changes to hooks; the report records the exclusion count. Truncated, unreadable, unsupported, changed, or malformed images are reported as incomplete or unavailable, never silently classified as clean. Legitimate instrumentation, hotpatches, or other loader changes can also cause differences.
 
-## Usage Instructions
+## Build
 
-1. Download the [latest release](https://github.com/jthuraisamy/TelemetrySourcerer/releases).
-1. Extract files.
-1. Launch the executable (run elevated for kernel-mode callbacks or more ETW sessions).
+Install **Visual Studio 2022**, the **Desktop development with C++** workload, **MSVC v143**, a Windows SDK, and **CMake 3.21 or later**. Build the Windows applications as **x64**. ARM64 and x86 application builds are not supported by this edition.
 
-### Kernel-mode Callbacks
+From a Visual Studio developer terminal at the repository root:
 
-To view kernel-mode callbacks, the tool needs to be run with elevated privileges to load a driver. The driver does not come signed, so consider enabling test signing mode, temporarily disabling driver signature enforcement (DSE), or signing the driver with a valid certificate:
+```powershell
+cmake -S . -B build -A x64 -DBUILD_TESTING=ON
+cmake --build build --config Release --parallel
+ctest --test-dir build -C Release --output-on-failure
+```
 
-#### Test Signing Mode
+The executables are `build\Release\TelemetrySourcerer.exe` and `build\Release\TelemetrySourcerer-cli.exe`. The Windows build links the normal Windows SDK libraries; it does not need a WDK, a custom driver, test signing, or changes to Secure Boot, Memory Integrity, or driver signature enforcement.
 
-1. Disable BitLocker and Secure Boot.
-1. Open an elevated Command Prompt window.
-1. Enter `bcdedit.exe -set TESTSIGNING ON`.
-1. Reboot system.
-1. Launch Telemetry Sourcerer with elevated privileges.
+CMake on a non-Windows host builds only the portable parser and JSON tests, not the Windows applications:
 
-#### Disable DSE with [KDU](https://github.com/hfiref0x/KDU)
+```sh
+cmake -S . -B build-portable -DBUILD_TESTING=ON
+cmake --build build-portable --parallel
+ctest --test-dir build-portable --output-on-failure
+```
 
-1. `git clone https://github.com/hfiref0x/KDU.git`
-1. Open an elevated Command Prompt window.
-1. Enter `kdu -dse 0` to disable DSE.
-1. Launch Telemetry Sourcerer with elevated privileges.
-1. Enter `kdu -dse 6` to enable DSE.
+## Use the GUI
 
-> This option may be [incompatible](https://github.com/hfiref0x/DSEFix#patchguard-incompatibility) with [KPP](https://en.wikipedia.org/wiki/Kernel_Patch_Protection) on Windows 8.1+.
+Launch `TelemetrySourcerer.exe`, select a collector tab, and use **Refresh** to collect a new snapshot. Collection runs in the background. Click a column heading to sort its table. **Export JSON...** saves the selected collector's report, including its scope notes and diagnostics.
 
-#### Sign Driver
+The process runs with the privileges of its caller. Start with a normal user session. If a query is denied, the report identifies the operation and Windows error; an elevated run may expose additional records. Elevation does not make the documented API scope system-wide.
 
-1. Get [SignTool](https://docs.microsoft.com/en-us/windows/win32/seccrypto/signtool) from the Windows SDK and an appropriate [cross-certificate](https://docs.microsoft.com/en-us/windows-hardware/drivers/install/cross-certificates-for-kernel-mode-code-signing) from Microsoft Docs.
-1. `signtool sign /a /ac "cross-cert.cer" /f "cert.pfx" /p "password" TelemetrySourcererDriver.sys` 
-1. Launch Telemetry Sourcerer with elevated privileges.
+## Use the CLI
 
-## Caveats and Limitations
+```powershell
+.\build\Release\TelemetrySourcerer-cli.exe --collector all --output report.json
+.\build\Release\TelemetrySourcerer-cli.exe --collector etw
+.\build\Release\TelemetrySourcerer-cli.exe --collector hooks --output hooks.json
+```
 
-- This tool is meant for research purposes only and is not OPSEC-safe for production use.
-- Compiled with Visual Studio 2019 using the Windows 10 SDK (10.0.19041.0) and WDK (2004).
-- Currently does not look for IAT/EAT user-mode hooks, or kernel-mode hooks.
-- The driver has not been thoroughly tested for abuse cases.
-- Tested on Windows 7 and 10 (x64) only.
+`--collector` accepts `all`, `etw`, `hooks`, `drivers`, or `filters`; the default is `all`. With no `--output`, JSON is written to standard output. An explicit output path is created or overwritten. `--help` prints usage.
 
-## Credits
+| Exit code | Meaning |
+| --- | --- |
+| `0` | All requested queries completed within their documented scope. This is not a clean-security verdict or a guarantee of complete system visibility. |
+| `2` | At least one collector is partial or unavailable. Read the diagnostics; a JSON report is still produced when output succeeds. |
+| `1` | Invalid arguments, an unrecoverable report-generation failure, or an output error. |
 
-This tool was developed by [@Jackson_T](https://twitter.com/Jackson_T) but builds upon the work of others:
+CLI JSON contains application/version metadata and a `reports` array. GUI export contains one report. Each report includes `state`, `columns`, `rows`, `notes`, and `diagnostics`; diagnostics retain the failing operation, numeric code, and message. Treat an empty table together with its state and notes, never as evidence that no telemetry or differences exist.
 
-- [@gentilkiwi](https://twitter.com/gentilkiwi) and [@fdiskyou](https://twitter.com/fdiskyou) for driver code that enumerates callback functions.
-- [@0x00dtm](https://twitter.com/0x00dtm) for the inline user-mode hook comparison logic.
+## Validation status
 
-## Related Articles and Projects
+Portable tests exercise JSON escaping, ETW buffer and association parsing, service/filter data bounds, and PE32/PE32+ parsing. PE cases include export ordinals, forwarded exports, relocation exclusions, image identity, malformed tables, and truncated inputs. These tests do not execute the Windows collector APIs.
 
-- [@matterpreter](https://twitter.com/matterpreter): [Mimidrv In Depth: Exploring Mimikatz’s Kernel Driver](https://posts.specterops.io/mimidrv-in-depth-4d273d19e148)
-- [@fdiskyou](https://twitter.com/fdiskyou): [Windows Kernel Ps Callbacks Experiments](http://deniable.org/windows/windows-callbacks)
-- [@matteomalvica](https://twitter.com/matteomalvica): [Silencing the EDR. How to disable process, threads and image-loading detection callbacks.](https://www.matteomalvica.com/blog/2020/07/15/silencing-the-edr/)
-- [@0x00dtm](https://twitter.com/0x00dtm): [Defeating Userland Hooks (ft. Bitdefender)](https://0x00sec.org/t/defeating-userland-hooks-ft-bitdefender/12496) ([Code](https://github.com/NtRaiseHardError/Antimalware-Research/tree/master/Generic/Userland%20Hooking/AntiHook))
-- [@palantir](https://medium.com/palantir): [Tampering with Windows Event Tracing: Background, Offense, and Defense](https://medium.com/palantir/tampering-with-windows-event-tracing-background-offense-and-defense-4be7ac62ac63)
+The Windows CI workflow builds **Debug and Release** on **`windows-2022`**, runs the tests and CLI smoke collections, and packages executables, documentation, and smoke-report JSON. That runner uses Windows Server, not a Windows 11 desktop. Inspect the actual workflow result and its artifacts for the commit being evaluated; the presence of a workflow is not a passing test result.
 
-## Licence
+Before describing this edition as validated on Windows 11 26H2, complete [docs/VALIDATION.md](docs/VALIDATION.md) on that release and record the exact build, privileges, commit, and results. Partial results caused by access restrictions must remain distinguishable from successful empty results.
 
-This project is licensed under the Apache License 2.0.
+## API references
+
+- ETW: [QueryAllTracesW](https://learn.microsoft.com/en-us/windows/win32/api/evntrace/nf-evntrace-queryalltracesw), [EnumerateTraceGuidsEx](https://learn.microsoft.com/en-us/windows/win32/api/evntrace/nf-evntrace-enumeratetraceguidsex), and [TdhEnumerateProviders](https://learn.microsoft.com/en-us/windows/win32/api/tdh/nf-tdh-tdhenumerateproviders).
+- Current-process modules and reads: [EnumProcessModulesEx](https://learn.microsoft.com/en-us/windows/win32/api/psapi/nf-psapi-enumprocessmodulesex), [ReadProcessMemory](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-readprocessmemory), and the [PE/COFF specification](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format).
+- Inventories: [EnumServicesStatusExW](https://learn.microsoft.com/en-us/windows/win32/api/winsvc/nf-winsvc-enumservicesstatusexw) and [FilterFindFirst](https://learn.microsoft.com/en-us/windows/win32/api/fltuser/nf-fltuser-filterfindfirst).
+- Target-release information: [Microsoft Windows 11 release information](https://learn.microsoft.com/en-us/windows/release-health/windows11-release-information).
+
+## Credits and license
+
+Telemetry Sourcerer was originally developed by [@Jackson_T](https://twitter.com/Jackson_T), with the source published by [jthuraisamy](https://github.com/jthuraisamy/TelemetrySourcerer).
+
+The original project credited [@gentilkiwi](https://twitter.com/gentilkiwi) and [@fdiskyou](https://twitter.com/fdiskyou) for kernel callback driver code, and [@0x00dtm](https://twitter.com/0x00dtm) for inline user-mode hook comparison logic. Those historical credits are retained; the legacy kernel driver and suppression code are not part of this diagnostics edition.
+
+Licensed under the [Apache License 2.0](LICENSE). See [CHANGELOG.md](CHANGELOG.md) for this branch's changes and the original release history.
